@@ -1,0 +1,73 @@
+name: Auto-Update Homebrew Formula on Release
+
+on:
+  repository_dispatch:
+    types:
+      - release-published
+  workflow_dispatch:
+    inputs:
+      formula:
+        description: "Formula name (clobrlm, clobr-vault, or clobr-charts)"
+        required: true
+      repo:
+        description: "Source repo under Clobrlm (clobrlm, vault, or charts)"
+        required: true
+      version:
+        description: "Semantic version without leading v (e.g. 1.2.1)"
+        required: true
+      asset:
+        description: "Release asset filename"
+        required: true
+      sha256:
+        description: "Expected 64-hex SHA-256 digest"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  update-formula:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tap
+        uses: actions/checkout@v6
+
+      - name: Validate digest & update Formula
+        env:
+          FORMULA: ${{ github.event.client_payload.formula || inputs.formula }}
+          SRC_REPO: ${{ github.event.client_payload.repo || github.event.client_payload.formula || inputs.repo }}
+          VER: ${{ github.event.client_payload.version || inputs.version }}
+          ASSET: ${{ github.event.client_payload.asset || inputs.asset }}
+          SHA256_IN: ${{ github.event.client_payload.sha256 || inputs.sha256 }}
+        run: |
+          case "${FORMULA}" in
+            clobrlm) SRC_REPO="clobrlm" ;;
+            clobr-vault) SRC_REPO="vault" ;;
+            clobr-charts) SRC_REPO="charts" ;;
+            *) echo "Unsupported formula: ${FORMULA}" >&2; exit 1 ;;
+          esac
+          echo "${SHA256_IN}" | grep -Eq '^[0-9a-f]{64}$'
+          NEW_URL="https://github.com/Clobrlm/${SRC_REPO}/releases/download/v${VER}/${ASSET}"
+          curl -fsSL "${NEW_URL}" -o /tmp/release_asset.tar.gz
+          ACTUAL_SHA="$(sha256sum /tmp/release_asset.tar.gz | awk '{print $1}')"
+          test "${ACTUAL_SHA}" = "${SHA256_IN}"
+          python3 - "Formula/${FORMULA}.rb" "${NEW_URL}" "${VER}" "${SHA256_IN}" <<'PY'
+          import pathlib, re, sys
+          fp = pathlib.Path(sys.argv[1])
+          txt = fp.read_text(encoding="utf-8")
+          txt = re.sub(r'url "[^"]+"', f'url "{sys.argv[2]}"', txt, count=1)
+          txt = re.sub(r'version "[^"]+"', f'version "{sys.argv[3]}"', txt, count=1)
+          txt = re.sub(r'sha256 "[0-9a-f]{64}"', f'sha256 "{sys.argv[4]}"', txt, count=1)
+          fp.write_text(txt, encoding="utf-8")
+          PY
+          ruby -c "Formula/${FORMULA}.rb"
+
+      - name: Commit updated formula as Clobr
+        run: |
+          git config user.name "Clobr"
+          git config user.email "Clobrlm@users.noreply.github.com"
+          if [ -n "$(git status --porcelain)" ]; then
+            git add Formula/
+            git commit -m "Update formula via verified release dispatch"
+            git push
+          fi
